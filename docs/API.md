@@ -40,6 +40,69 @@ Status code mapping: `400` validation, `401` missing/invalid auth, `403` policy 
 
 ---
 
+## Authentication endpoints
+
+### `POST /api/auth/register`
+
+Create a user and return a Sanctum personal access token.
+
+- **Auth:** `public`
+- **Request:**
+  ```json
+  {
+    "name": "Jane Doe",
+    "email": "jane@example.com",
+    "password": "Password123!",
+    "password_confirmation": "Password123!",
+    "device_name": "my-app"
+  }
+  ```
+- **Response 201:**
+  ```json
+  {
+    "data": {
+      "user": {"id": 1, "name": "Jane Doe", "email": "jane@example.com"},
+      "token": "1|..."
+    }
+  }
+  ```
+
+### `POST /api/auth/login`
+
+Authenticate with email/password and return a Sanctum personal access token.
+
+- **Auth:** `public`
+- **Request:**
+  ```json
+  {
+    "email": "jane@example.com",
+    "password": "Password123!",
+    "device_name": "my-app"
+  }
+  ```
+- **Response 200:** same payload shape as register.
+
+### `GET /api/auth/me`
+
+Return the authenticated user profile.
+
+- **Auth:** `sanctum`
+- **Response 200:**
+  ```json
+  {
+    "data": {"id": 1, "name": "Jane Doe", "email": "jane@example.com"}
+  }
+  ```
+
+### `POST /api/auth/logout`
+
+Revoke the current bearer token.
+
+- **Auth:** `sanctum`
+- **Response 204:** empty body.
+
+---
+
 ## Endpoints
 
 ### 1. `GET /api/quotations`

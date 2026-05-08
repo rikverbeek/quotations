@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 use App\Http\Controllers\Api\QuotationApiController;
+use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Webhook\PaymentCallbackController;
 use App\Http\Middleware\ValidateQuotationAccess;
 use Illuminate\Support\Facades\Route;
@@ -16,6 +17,16 @@ use Illuminate\Support\Facades\Route;
 |   - signed token (ValidateQuotationAccess): public quotation links
 |   - none:   the anonymous RFQ submission endpoint
 */
+
+Route::prefix('auth')->group(function () {
+    Route::post('register', [AuthController::class, 'register']);
+    Route::post('login', [AuthController::class, 'login']);
+
+    Route::middleware(['auth:sanctum'])->group(function () {
+        Route::get('me', [AuthController::class, 'me']);
+        Route::post('logout', [AuthController::class, 'logout']);
+    });
+});
 
 Route::prefix('quotations')->group(function () {
     // Anonymous: a guest can request a quotation without an account.
