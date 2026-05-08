@@ -1,145 +1,215 @@
-# Roadmap — Quotations service path
+# Roadmap — sba_quotations
 
-> Adapted from Holden's 5-phase plan for the in-monolith module, reframed
-> for the standalone-service path. The standalone repo (this one) is the
-> **destination**; the in-monolith module is the **vehicle** that gets us
-> there safely.
-
-## Timeline (target — illustrative, not committed)
+The standalone Quotations service is the destination. The legacy
+`quotation.php` page and the Cadre `Quotation` namespace inside
+`sba_developer` will be migrated **to** this service. This document
+plans that migration as a sequence of GO/NO-GO gates.
 
 ```
-                       ┌──────────────────────────── this repo gets real ──────────┐
-Phase 0   Phase 1            Phase 2              Phase 3            Phase 4   Phase 5
-Scaffold  Module-in-monolith Module hardens       Promotion triggers Extract   Decommission
-(now)     (next 1-2 sprints) (until triggers fire)evaluation         ↓         monolith module
-   │         │                  │                     │              ↓             │
-   │         │                  │                     │           cut-over         │
-   ▼         ▼                  ▼                     ▼              ▼             ▼
-  GO       GO/NOGO           GO/NOGO              GO/NOGO         GO/NOGO        GO/NOGO
+Phase 0     Phase 1            Phase 2          Phase 3         Phase 4         Phase 5
+Standalone  Real integrations  Migration        Read            Write           Decommission
+runnable    (HTTP, queues,     cutover          switchover      switchover      legacy
+(DONE)      Postgres, PDF)     (dual-write)     (legacy reads   (legacy writes  (delete legacy
+                                                from this svc)  go away)        code + tables)
+   │            │                  │                │               │               │
+   ▼            ▼                  ▼                ▼               ▼               ▼
+  GO          GO/NOGO            GO/NOGO          GO/NOGO         GO/NOGO         GO/NOGO
 ```
 
-## Phase 0 — Scaffold (this commit)
+---
 
-**Outcome:** This repo exists with the future-state shape sketched.
+## Phase 0 — Standalone runnable scaffold (DONE — 2026-05-08)
+
+**Outcome:** A standalone Laravel 13 service that runs end-to-end on a
+clean machine with `composer install` + `php artisan migrate` +
+`php artisan serve`, with a passing test suite and the Quotations
+domain implemented.
 
 **Done when:**
 
-- [x] Laravel 13 project scaffolded.
-- [x] Models, services, DTOs, events, listeners, policies, controllers,
-      requests, resources, middleware, provider, repository all sketched.
-- [x] 5 migrations land canonical schema.
-- [x] 9 REST endpoints registered in `routes/api.php`.
-- [x] `composer dump-autoload` resolves all namespaces.
-- [x] `docs/{README,ROADMAP,ARCHITECTURE,API}.md` published.
+- [x] Laravel 13 + Sanctum installed and configured.
+- [x] 11 quotation REST endpoints registered + 1 payment webhook
+      (16 routes total including framework / Sanctum / storage).
+- [x] 5 `quotation_*` migrations + `webhook_events` +
+      `quotation_idempotency_keys` + Sanctum personal-access-tokens.
+- [x] Real Eloquent models: `Quotation`, `QuotationProduct`,
+      `QuotationContact`, `QuotationStatusLog`,
+      `QuotationProductAttribute`.
+- [x] Real services: `QuotationService` (recomputes totals correctly),
+      `QuotationQueryService`, `QuotationAccessTokenService`,
+      `QuotationPdfService`.
+- [x] Real listeners writing to `webhook_events`:
+      `FanOutWebhookEvent`, `LogQuotationStatusChange`,
+      `SendPublishedQuotationEmail`.
+- [x] `QuotationPublishedMail` mailable rendered through the `log`
+      mail driver in dev.
+- [x] Signed-URL public view via `ValidateQuotationAccess` middleware.
+- [x] `Idempotency-Key` enforced on `POST /api/quotations/{uuid}/convert`.
+- [x] In-process fake Orders client used when
+      `services.orders.base_url` is empty.
+- [x] `LegacyCustomerClient` + `LegacyProductClient` interfaces in
+      place (Phase 1 ships HTTP implementations).
+- [x] SQLite dev DB (`database/database.sqlite`, gitignored).
+- [x] 9 / 9 feature tests passing (32 assertions): anonymous RFQ,
+      unauthenticated index rejected, public-view signed-token gating,
+      publish dispatches event + emails customer, update recomputes
+      totals, PDF endpoint, payment webhook records event + advances
+      status.
+- [x] `docs/{README,ARCHITECTURE,ROADMAP,API}.md` describe the
+      standalone-first reality.
 
-**GO → Phase 1:** Holden's module-in-monolith design accepted by Rik.
-**NO-GO:** Different bounded context wins the next extraction slot.
+**GO → Phase 1:** Rik signs off on PostgreSQL vs MySQL and the mail /
+queue / PDF library choices (see Open questions at the bottom).
 
----
-
-## Phase 1 — Build the module inside the monolith
-
-**Outcome:** Quotations lives as `App\Modules\Quotations\…` in
-`sba_developer/laravel/`, behind a feature flag, dual-writing if needed.
-
-**Work:**
-
-- Create the module tree inside `sba_developer/laravel/` mirroring this
-  repo's `app/` layout (with the `Modules/Quotations/` namespace prefix).
-- Re-implement the existing 8 cadre Quotation endpoints behind the
-  module's controllers — the cadre routes proxy to the module.
-- Add `QuotationServiceProvider` to the monolith's bootstrap.
-- Domain events fire; FanOutWebhookEvent is feature-flagged off until
-  Phase 2.
-
-**This sandbox during Phase 1:** **design-reference only.** No code is
-copied here. Schema/contract changes flow monolith → this repo as
-documentation updates.
-
-**GO → Phase 2:**
-- All legacy quotation surfaces routed through the module.
-- Zero regressions in `tests/Browser/quotation*` (Playwright).
-- Customer-visible behaviour unchanged.
-
-**NO-GO:** Significant test failures or behavioural drift. Hold here.
+**Rollback:** N/A — this is the starting state.
 
 ---
 
-## Phase 2 — Module hardens, GA in monolith
+## Phase 1 — Real integrations
 
-**Outcome:** The module is the only quotation code path. The legacy
-controllers/routes are deleted from `cadre/`.
+**Outcome:** Service is production-shaped: real DB, real outbound
+clients, real mail, real queue, real PDF.
 
-**Work:**
+**Done when:**
 
-- Delete `cadre/application/Http/Controllers/SurfaceApi/Quotation/*`.
-- Delete `cadre/application/Routes/Http/SurfaceApi/QuotationRouter.php`.
-- Move quotation Eloquent models into the module namespace.
-- Turn on FanOutWebhookEvent with at least one real subscriber.
-- Add module-level metrics + tracing.
+- [ ] PostgreSQL or MySQL configured (Rik to choose); migrations run
+      cleanly on the chosen engine; SQLite remains the test DB.
+- [ ] `HttpLegacyCustomerClient` + `HttpLegacyProductClient` implemented
+      against the legacy storefront's REST surface, with a circuit
+      breaker and per-process cache.
+- [ ] Real `OrdersClient` (Guzzle + retry + Idempotency-Key forwarding);
+      `FakeOrdersClient` retired or kept as a test double only.
+- [ ] PDF rendering through a real engine (spatie/laravel-pdf or
+      barryvdh/laravel-dompdf — Rik to choose). `/pdf` endpoint returns
+      `application/pdf`.
+- [ ] Real mail driver (SMTP or SES); `QuotationPublishedMail` lands in
+      a real inbox in staging.
+- [ ] All listeners (`SendPublishedQuotationEmail`, `FanOutWebhookEvent`,
+      `LogQuotationStatusChange`) declare `ShouldQueue`; Redis queue
+      backend wired; failed-jobs table + DLQ visibility.
+- [ ] CORS configured for the legacy storefront origin.
+- [ ] Health-check endpoint (`/up` already exists; verify it touches DB
+      + Redis when Phase 1 ships).
 
-**GO → Phase 3:** Module has been GA for ≥ 1 quarter without rollback.
-Domain events are consumed by ≥ 2 internal subscribers.
+**GO → Phase 2:** Staging environment runs the service for ≥ 7 days
+with no manual intervention; webhook fan-out succeeds against a real
+subscriber.
 
----
-
-## Phase 3 — Promotion trigger evaluation
-
-**Outcome:** A YES/NO decision on extracting the module into this repo.
-
-**Promotion triggers — extract when ANY of these fires** (Holden's list):
-
-1. Quotation traffic forces independent scaling decisions (autoscaling
-   the monolith just to absorb RFQ spikes).
-2. A separate team owns Quotations end-to-end and friction in the shared
-   monolith repo measurably slows them.
-3. Compliance / data-residency requires a dedicated Quotations DB.
-4. A non-PHP consumer (mobile, partner integration, BI) needs a stable
-   public REST contract that's awkward to expose from the monolith.
-5. Deploy cadence for Quotations needs to diverge from the monolith
-   (faster or slower) and feature flags can no longer paper over it.
-6. The blast radius of a quotation bug now affects unrelated checkout
-   flows — physical isolation is cheaper than continued coupling.
-
-**GO → Phase 4:** ≥ 1 trigger fires; cost/benefit accepted by Rik + Lead.
-**NO-GO:** Stay at Phase 2 indefinitely. This repo remains a sandbox.
+**Rollback:** Revert config to Phase 0 defaults (SQLite, log mailer,
+fake Orders client). The service still runs.
 
 ---
 
-## Phase 4 — Extract module → standalone service (this repo)
+## Phase 2 — Migration cutover (dual-write)
 
-**Outcome:** This repo is the production Quotations service.
+**Outcome:** Every quotation written through the legacy storefront also
+lands in this service. Reads still come from the legacy DB.
 
-**Work (in order):**
+**Done when:**
 
-1. **Parity tests**: copy module's feature tests here, ensure they pass
-   against the standalone DB schema.
-2. **Dual-write**: monolith module writes to BOTH cadre DB and this
-   service (via REST). Read still served from cadre DB.
-3. **Read cut-over**: storefront BFF + admin UI read from this service.
-   Monolith module becomes a thin proxy for backwards compatibility.
-4. **Write cut-over**: monolith module stops writing to cadre DB. This
-   service is sole writer.
-5. **Backfill**: one-shot migration of historical rows into this
-   service's DB.
+- [ ] Legacy `quotation.php` and the Cadre Quotation surfaces in
+      `cadre/application/Http/Controllers/SurfaceApi/Quotation/*` mirror
+      every write to this service via REST (best-effort, logged on
+      failure, never blocks the legacy write).
+- [ ] Mirror includes: RFQ submit, edit, publish, accept, convert,
+      delete, status changes.
+- [ ] Backfill job copies historical quotations from the legacy DB into
+      this service's DB; checksums confirm parity.
+- [ ] Side-by-side parity tests: PHPUnit feature tests in this repo,
+      Playwright tests in `sba_developer` exercise the legacy UI and
+      assert that this service's DB matches.
+- [ ] Mirror failures are surfaced in the `webhook_events`-style ledger
+      (or equivalent) for investigation.
+
+**GO → Phase 3:** Mirror parity ≥ 99.9 % over 30 days; backfill
+checksums clean.
+
+**Rollback:** Disable the mirror. Legacy continues as sole source of
+truth. This service retains its data but stops receiving new writes.
+
+---
+
+## Phase 3 — Read switchover
+
+**Outcome:** The legacy storefront reads quotations from this service.
+Cadre's `QuotationRouter` becomes a thin pass-through.
+
+**Done when:**
+
+- [ ] `quotation.php` proxies all reads (list, show, public-view,
+      PDF) to this service.
+- [ ] `cadre/application/Routes/Http/SurfaceApi/QuotationRouter.php`
+      forwards to this service's REST endpoints.
+- [ ] Page-load latency for legacy quotation views is within budget
+      (Rik to set the threshold).
+- [ ] Legacy DB still receives writes (via the Phase 2 dual-write
+      path); reads are fully out of the legacy DB.
+
+**GO → Phase 4:** 14 days of read traffic served from this service with
+zero customer-visible regressions.
+
+**Rollback:** Flip the read flag back to the legacy DB. Dual-write
+keeps the data in sync, so rollback is a config change.
+
+---
+
+## Phase 4 — Write switchover
+
+**Outcome:** This service is the sole writer. Legacy `quotation.php`
+and the Cadre Quotation controllers no longer write to the legacy DB.
+
+**Done when:**
+
+- [ ] Storefront submits RFQs directly to this service (either via
+      CORS-allowed POSTs from the browser, or via a thin storefront BFF
+      — see Open questions).
+- [ ] Admin actions (publish / edit / convert / delete) are issued from
+      the legacy admin against this service's REST endpoints.
+- [ ] Legacy `quotation.php` and the Cadre controllers stop writing to
+      the legacy quotation tables.
+- [ ] Dual-write is removed; mirror code deleted.
 
 **GO → Phase 5:** 30 days of production traffic with this service as
-sole writer, zero rollback events, error budget healthy.
+sole writer, zero rollback events.
 
-**NO-GO:** Roll back to dual-write or read-cut-over previous step.
-Investigate, fix, retry. Never skip a step.
+**Rollback:** Re-enable dual-write from Phase 2; route writes back to
+legacy. Investigate, fix, retry.
 
 ---
 
-## Phase 5 — Decommission monolith module
+## Phase 5 — Decommission legacy
 
-**Outcome:** `sba_developer/laravel/app/Modules/Quotations/` deleted.
+**Outcome:** The legacy quotation code is gone. Quotation tables move
+out of the legacy DB.
 
-**Work:**
+**Done when:**
 
-- Remove the module directory and its provider registration.
-- Replace the monolith's quotation BFF endpoints with thin proxies to
-  this service (or remove if the FE talks to this service directly).
-- Update internal docs.
+- [ ] Delete `quotation.php` from the storefront root.
+- [ ] Delete `includes/Vendre/Admin/Page/Quotations.php`.
+- [ ] Delete `cadre/application/Concepts/Quotation/`.
+- [ ] Delete `cadre/application/Models/Eloquent/Quotation*.php`.
+- [ ] Delete `cadre/application/Routes/Http/SurfaceApi/QuotationRouter.php`.
+- [ ] Delete `cadre/application/Http/Controllers/SurfaceApi/Quotation/*`.
+- [ ] Archive the Cadre Quotation namespace (tag the last commit).
+- [ ] Drop the legacy quotation tables from the legacy DB; this
+      service's DB is now the only home for quotation data.
+- [ ] Update internal docs and runbooks to remove references.
 
-**GO → done.** Ship the deletion PR. Tag the release. Celebrate.
+**GO → done.** Ship the deletion PR. Tag the release.
+
+**Rollback:** Restore the deleted code from the archive tag and
+re-enable dual-write. (Don't.)
+
+---
+
+## Open questions for Rik
+
+1. **Database engine** — PostgreSQL or MySQL for Phase 1?
+2. **Mail driver** — SMTP (which host?) or AWS SES?
+3. **PDF library** — spatie/laravel-pdf (Chromium-backed, modern) or
+   barryvdh/laravel-dompdf (pure PHP, lighter ops)?
+4. **Queue backend** — confirm Redis, or use the database driver to
+   keep ops simple in Phase 1?
+5. **Public RFQ endpoint at Phase 4** — direct CORS POST from the
+   storefront browser to this service, or a thin Laravel storefront
+   BFF that forwards?

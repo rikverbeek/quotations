@@ -9,27 +9,29 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Database\Eloquent\SoftDeletes;
 
 /**
  * Quotation aggregate root.
  *
- * Mirrors the legacy `quotations` table from sba_developer/_sba.sql, but
- * extended for standalone-service shape:
- *   - `uuid` is the public identifier surfaced via REST.
- *   - `status` is denormalised here for fast filtering (the historical
- *     `quotation_status_logs` table remains the audit trail).
- *   - Monetary totals are recomputed on save via QuotationService.
- *
+ * @property int $id
  * @property string $uuid
  * @property int|null $customer_id
  * @property int|null $admin_id
  * @property string $status
  * @property \Illuminate\Support\Carbon|null $expires_at
+ * @property \Illuminate\Support\Carbon|null $published_at
+ * @property \Illuminate\Support\Carbon|null $accepted_at
+ * @property \Illuminate\Support\Carbon|null $converted_at
+ * @property \Illuminate\Support\Carbon|null $expired_at
+ * @property string|null $order_id
+ * @property string|null $note
  */
 class Quotation extends Model
 {
     use HasFactory;
     use HasUuids;
+    use SoftDeletes;
 
     protected $fillable = [
         'uuid',
@@ -42,13 +44,23 @@ class Quotation extends Model
         'market_id',
         'status',
         'expires_at',
+        'published_at',
+        'accepted_at',
+        'converted_at',
+        'expired_at',
         'subtotal',
         'tax_total',
         'grand_total',
+        'order_id',
+        'note',
     ];
 
     protected $casts = [
         'expires_at' => 'date',
+        'published_at' => 'datetime',
+        'accepted_at' => 'datetime',
+        'converted_at' => 'datetime',
+        'expired_at' => 'datetime',
         'subtotal' => 'decimal:4',
         'tax_total' => 'decimal:4',
         'grand_total' => 'decimal:4',

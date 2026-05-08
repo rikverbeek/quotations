@@ -35,4 +35,24 @@ return [
         ],
     ],
 
+    // Future Orders microservice. When base_url is empty the QuotationService
+    // mints a deterministic local order id (Phase 0 standalone behaviour).
+    'orders' => [
+        'base_url' => env('ORDERS_BASE_URL', ''),
+        'token' => env('ORDERS_API_TOKEN', ''),
+    ],
+
+    // Outbound webhook fan-out. When url is empty FanOutWebhookEvent only
+    // records to the webhook_events table (Phase 0 default).
+    'fanout' => [
+        'url' => env('FANOUT_WEBHOOK_URL', ''),
+        'secret' => env('FANOUT_WEBHOOK_SECRET', ''),
+    ],
+
+    // Read-side clients into the legacy storefront (Phase 1).
+    'legacy_storefront' => [
+        'base_url' => env('LEGACY_STOREFRONT_BASE_URL', ''),
+        'token' => env('LEGACY_STOREFRONT_TOKEN', ''),
+    ],
+
 ];

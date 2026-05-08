@@ -16,7 +16,7 @@ class LogQuotationStatusChange
             'quotation_id' => $event->quotation->id,
             'from_status' => $event->fromStatus,
             'to_status' => $event->toStatus,
-            'status_id' => 0, // TODO: map to legacy numeric status_id when promoting back to monolith.
+            'status_id' => 0, // Phase 2: map to legacy numeric status_id when bridging.
         ]);
     }
 }

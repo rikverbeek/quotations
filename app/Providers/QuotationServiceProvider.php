@@ -12,22 +12,27 @@ use App\Events\QuotationStatusChanged;
 use App\Listeners\FanOutWebhookEvent;
 use App\Listeners\LogQuotationStatusChange;
 use App\Listeners\SendPublishedQuotationEmail;
+use App\Models\Quotation;
+use App\Policies\QuotationPolicy;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\ServiceProvider;
 
 /**
- * Wires up the Quotations bounded context: event listeners, route
- * groups, and policy bindings. Registered in bootstrap/providers.php.
+ * Wires up the Quotations bounded context: event listeners, policy
+ * bindings, and module config. Registered in bootstrap/providers.php.
  */
 class QuotationServiceProvider extends ServiceProvider
 {
     public function register(): void
     {
-        // TODO: bind QuotationRepository contract -> implementation when extracted.
+        $this->mergeConfigFrom(__DIR__ . '/../../config/quotations.php', 'quotations');
     }
 
     public function boot(): void
     {
+        Gate::policy(Quotation::class, QuotationPolicy::class);
+
         Event::listen(QuotationStatusChanged::class, LogQuotationStatusChange::class);
         Event::listen(QuotationPublished::class, SendPublishedQuotationEmail::class);
 

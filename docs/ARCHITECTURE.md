@@ -1,79 +1,173 @@
-# Architecture — Quotations service (standalone shape)
+# Architecture — sba_quotations
 
-## Anatomy
+A standalone Laravel 13 service. It owns the Quotations bounded context
+end-to-end and runs independently of the legacy `sba_developer` storefront.
 
-```
-app/
-├── Http/
-│   ├── Controllers/Api/QuotationApiController.php   ← 9 REST actions
-│   ├── Controllers/Webhook/PaymentCallbackController.php
-│   ├── Middleware/ValidateQuotationAccess.php       ← signed-token gate
-│   ├── Requests/{Store,Update,Convert}…             ← FormRequest validators
-│   └── Resources/{Quotation,QuotationProduct}…      ← JSON serialisers
-├── Services/
-│   ├── QuotationService.php          ← write side, owns transitions
-│   ├── QuotationQueryService.php     ← read side, list/find
-│   ├── QuotationPdfService.php       ← rendering
-│   └── QuotationAccessTokenService.php ← signed JWT for public links
-├── Repositories/QuotationRepository.php  ← persistence boundary
-├── DTOs/                                  ← inbound value objects
-├── Models/                                ← Eloquent (5 tables)
-├── Events/                                ← 5 domain events
-├── Listeners/                             ← email, webhook fan-out, audit log
-├── Policies/QuotationPolicy.php
-└── Providers/QuotationServiceProvider.php ← wires events, policies
-```
+## 1. Service responsibilities
 
-The shape is identical to the in-monolith module Holden recommended,
-minus the `App\Modules\Quotations\…` prefix (this is *the* app).
+**In scope:**
 
-## Public surfaces
+- Quotation lifecycle and persistence (draft, published, accepted,
+  converted, withdrawn, expired).
+- Anonymous RFQ ingestion and admin-driven quotation editing.
+- Signed-URL public view + accept for end customers.
+- Synchronous handoff to the Orders service when a quotation is
+  converted.
+- Emitting domain events (in-process listeners) and recording outbound
+  webhook fan-out attempts in a local ledger.
+- Quotation PDF rendering.
 
-| Kind | Surface | Notes |
-|---|---|---|
-| **REST** | 9 endpoints under `/api/quotations` | See [API.md](API.md). |
-| **Domain events** (in-process) | `QuotationCreated`, `QuotationPublished`, `QuotationStatusChanged`, `QuotationConvertedToOrder`, `QuotationExpired` | Listeners are queued. |
-| **Webhook fan-out** | All five events POST to subscribers via `FanOutWebhookEvent` | CloudEvents envelope, HMAC signed. Subscriber registry TBD. |
-| **Payment callbacks** | `POST /webhooks/payments/{provider}` | Inbound from Briqpay / Klarna / Svea. |
+**Out of scope:**
 
-## Auth model
+- Customer accounts / authentication (legacy storefront owns this).
+- Product catalogue (read-only consumer of the legacy storefront).
+- Order creation and order lifecycle (Orders service owns this).
+- Admin UI — there is no admin UI in this service. Admin actions are
+  driven by Sanctum-authenticated REST calls from a separate admin
+  client (legacy admin during cutover, replacement TBD).
+- Payment processing — only webhook ingestion of provider callbacks.
 
-| Caller | Mechanism | Notes |
-|---|---|---|
-| **Storefront via BFF** | Sanctum personal token | The Vue/PHP storefront talks to a thin BFF; the BFF carries a Sanctum token to this service. |
-| **Admin UI** | Sanctum personal token + `admin` ability | Same mechanism, broader scope. |
-| **External integrators** | OAuth2 client-credentials | Future — `passport` / `socialite` provider stub planned. |
-| **Public quotation share link** | Signed JWT (`QuotationAccessTokenService`) — verified by `ValidateQuotationAccess` middleware | Scoped (`view`, `accept`), short-lived, revocable via jti cache. |
-| **Anonymous RFQ submission** | None | One endpoint only: `POST /api/quotations/request`. Heavy rate limit + captcha planned. |
-| **Inbound payment webhook** | Per-provider HMAC signature | Verified inside `PaymentCallbackController`. |
+## 2. Bounded context & data ownership
 
-## Data boundary
+This service owns the following tables in its own database:
 
-| Phase | Where the data lives |
+| Table | Purpose |
 |---|---|
-| Phase 1–2 (in-monolith module) | Shares `cadre` MariaDB. The module reads/writes via Eloquent. **No schema duplication.** |
-| Phase 4+ (extracted) | This service owns its own DB (MariaDB or PostgreSQL). 5 tables: `quotations`, `quotation_products`, `quotation_contacts`, `quotation_status_logs`, `quotation_product_attributes`. |
+| `quotations` | Header row: status, totals, currency, market, expiry, contact + customer FKs, generated UUID, signed-URL token nonce. |
+| `quotation_products` | Line items with snapshotted `model`, `name`, `unit_price`. |
+| `quotation_product_attributes` | Per-line option / personalisation attributes. |
+| `quotation_contacts` | Anonymous-RFQ contact details (used when no `customer_id`). |
+| `quotation_status_log` | Append-only status-transition audit. |
+| `webhook_events` | Outbound-event ledger (one row per emission, with delivery state). |
+| `quotation_idempotency_keys` | `Idempotency-Key` → original-response cache for `/convert`. |
 
-The migrations in this repo are the **future state** schema. They drop
-the legacy `quotation_comments` table (admin commentary moves to a
-generic `notes` cross-cutting service or stays in the monolith) and add
-`status` + totals columns that the legacy monolith reconstructs from
-joins.
+**Read-only dependencies on the legacy storefront** (during and after
+cutover) are accessed exclusively through two interfaces:
 
-## Cross-service contracts
+```php
+interface LegacyCustomerClient
+{
+    /** @return array{id:int, email:string, name:string, market_id:?int, customer_group_id:?int}|null */
+    public function find(int $customerId): ?array;
+}
 
-| This service needs… | Today (in monolith) | Tomorrow (extracted) |
+interface LegacyProductClient
+{
+    /** @return array{id:int, model:string, name:string, price:float}|null */
+    public function find(int $productId): ?array;
+}
+```
+
+Phase 0 ships interface-only — `quotation_products` snapshots price /
+model / name at insert time, so the service is functional without a live
+catalogue. Phase 1 introduces concrete HTTP-backed implementations
+(circuit-broken, per-request cached).
+
+This service NEVER reads `customers` or `products` tables directly.
+
+## 3. Public surfaces
+
+### REST (11 endpoints under `/api/quotations` + inbound payment webhook)
+
+| Method | Path | Purpose |
 |---|---|---|
-| **Customer profile** (id, name, group, market) | Direct read of `customers` + `customer_groups` tables. | `GET /customers/{id}` against the Customers service, with circuit breaker. |
-| **Product catalogue** (price, model, name, options) | Direct read of `products`, `products_description`, `products_attributes`. | `GET /products/{id}` against the Products service, results cached per-quotation in `quotation_products` snapshot columns. |
-| **Order creation** (convert to order) | Direct INSERT into `orders` + `orders_products` (transactional). | `POST /orders` against the Orders service, idempotent via `Idempotency-Key`. |
-| **Email delivery** | Laravel `Mail::send` via SMTP. | Same — owns its mail queue. |
+| GET | `/api/quotations` | List (sanctum). |
+| POST | `/api/quotations/request` | Anonymous / authenticated RFQ submit. |
+| GET | `/api/quotations/{uuid}` | Show (sanctum, policy-gated). |
+| GET | `/api/quotations/{uuid}/public` | Show via signed token. |
+| PATCH | `/api/quotations/{uuid}` | Edit, recomputes totals. |
+| POST | `/api/quotations/{uuid}/publish` | Draft → published, emails customer. |
+| POST | `/api/quotations/{uuid}/accept` | Customer accepts. |
+| POST | `/api/quotations/{uuid}/convert` | Accepted → Orders service. `Idempotency-Key` required. |
+| GET | `/api/quotations/{uuid}/pdf` | Rendered PDF (HTML in Phase 0). |
+| DELETE | `/api/quotations/{uuid}` | Soft-delete (admin). |
+| POST | `/api/webhooks/payments/{provider}` | Inbound payment-provider callback. |
 
-## Risks (carried over from Holden, restated for the standalone shape)
+Full contracts in [API.md](API.md).
 
-1. **Schema drift between monolith DB and this service's DB during dual-write.** Mitigation: schema parity test in CI, dual-write feature-flagged, single source of truth (this repo's migrations) once cut over.
-2. **Cross-service joins disappear.** Listing quotations no longer joins customer name + product image cheaply. Mitigation: snapshot fields on `quotations`/`quotation_products` (already present); BFF composes views.
-3. **Auth model fragmentation.** Sanctum + OAuth2 + signed JWT + provider-HMAC is four mechanisms. Mitigation: each is documented and isolated to one entry point; one middleware per mechanism.
-4. **Event-loss between in-process listeners and webhook subscribers.** Mitigation: all listeners queued + DLQ, webhook fan-out has retry-with-backoff and dead-letter visibility.
-5. **PDF rendering memory pressure.** A separate process / FaaS could be needed for high-volume periods. Mitigation: `QuotationPdfService` is a contract — swap implementation without touching callers.
-6. **Backfill bugs corrupting historical quotations.** Mitigation: backfill is one-shot, gated, with full pre/post checksums; runs into a shadow DB first; cut-over is a config flip, not a data flip.
+### In-process domain events
+
+`QuotationCreated`, `QuotationPublished`, `QuotationStatusChanged`,
+`QuotationConvertedToOrder`, `QuotationExpired`. Wired in
+`QuotationServiceProvider`. Listeners run synchronously in Phase 0 and
+move to the Redis queue in Phase 1.
+
+### Outbound webhook events
+
+Every domain event is also recorded in the `webhook_events` table by
+`FanOutWebhookEvent`. When `FANOUT_WEBHOOK_URL` is set, the listener
+POSTs the event (CloudEvents envelope, HMAC signed) to the configured
+subscriber. Phase 1 will introduce a multi-subscriber registry.
+
+## 4. Boundary with the future Orders service
+
+`QuotationApiController@convertToOrder` calls a single seam:
+
+- **Synchronous HTTP**: `POST {services.orders.base_url}/orders` with
+  the converted quotation payload.
+- **`Idempotency-Key`** is required on the inbound `/convert` call AND
+  forwarded to the Orders service so the same quotation cannot create
+  two orders even on retry storms.
+- **Fallback**: when `services.orders.base_url` is empty (Phase 0
+  default), the controller uses an in-process `FakeOrdersClient` that
+  returns a deterministic `order_id` derived from the quotation UUID and
+  marks the quotation converted. This keeps the service runnable and
+  testable end-to-end without an Orders deployment.
+- **Failure mode**: a real `502` from the Orders service surfaces as
+  `502 ORDERS_SERVICE_UNAVAILABLE` to the caller; the quotation stays
+  `accepted` and the call is safe to retry with the same key.
+
+## 5. Auth model
+
+| Caller | Mechanism |
+|---|---|
+| Authenticated REST consumers (admin tooling, legacy storefront BFF) | Sanctum bearer token (`Authorization: Bearer …`). |
+| Public quotation view / accept | Signed JWT issued by `QuotationAccessTokenService`, verified by `ValidateQuotationAccess` middleware. Scope claim (`view`, `accept`), short-lived, revocable via JTI. |
+| Anonymous RFQ submit | None. Heavily rate-limited per IP + email. |
+| Inbound payment webhook | Per-provider HMAC signature, verified inside `PaymentCallbackController`. |
+
+There is no admin UI in this service — Sanctum tokens are issued to
+upstream admin clients out-of-band (Phase 0: artisan command; Phase 1:
+admin token endpoint).
+
+## 6. Deployment topology
+
+```
+              ┌──────────────────────┐
+              │  Legacy storefront   │
+              │  (sba_developer)     │
+              └──────────┬───────────┘
+                         │  REST (Sanctum)
+                         ▼
+              ┌──────────────────────┐    REST (Idempotency-Key)
+              │   sba_quotations     │ ─────────────────────────►  ┌──────────────┐
+              │   (this service)     │                              │ Orders svc   │
+              │                      │ ◄─── webhooks (payments) ─── └──────────────┘
+              └──────┬─────────┬─────┘
+                     │         │
+       outbound      │         │  log mailer (dev) / SMTP (prod)
+       webhooks      ▼         ▼
+              ┌────────────┐  ┌────────────┐
+              │ subscribers│  │  customer  │
+              │  (Phase 1) │  │   email    │
+              └────────────┘  └────────────┘
+```
+
+Each box is a separate process. This service is stateless except for
+its own DB. Horizontal scaling is one config knob away once Phase 1 puts
+listeners on Redis.
+
+## 7. Observability hooks
+
+- **`webhook_events` ledger** — one row per emitted domain event with
+  delivery state (`pending` / `delivered` / `failed`), payload, target
+  URL, attempt count. Operational dashboard fodder; also the audit
+  source-of-truth.
+- **`quotation_status_log`** — every status transition with actor and
+  timestamp.
+- **Log mailer in dev** — `MAIL_MAILER=log` writes
+  `QuotationPublishedMail` straight to `storage/logs/laravel.log` so you
+  can verify publish flows without an SMTP server.
+- **Queued listeners (Phase 1)** — moving to Redis lets us add tracing
+  spans across event → listener → webhook attempt without reworking
+  call sites.

@@ -5,35 +5,36 @@ declare(strict_types=1);
 namespace App\Services;
 
 use App\Models\Quotation;
+use App\Repositories\QuotationRepository;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Support\Carbon;
 
 /**
- * Read-side query service. Kept separate from QuotationService so the
- * read model can be optimised (cached, projected, or backed by a
- * separate read store) without touching the write path.
+ * Read-side query service. Held separate from QuotationService so the
+ * read model can be optimised (cached / projected) without touching the
+ * write path.
  */
 class QuotationQueryService
 {
+    public function __construct(private readonly QuotationRepository $repository) {}
+
     /**
-     * @param  array<string,mixed>  $filters  customer_id, status, expires_before, market_id, search...
+     * @param  array<string,mixed>  $filters
      */
-    public function paginate(array $filters = [], int $perPage = 25): LengthAwarePaginator
+    public function paginate(array $filters = [], int $perPage = 25, ?int $callerCustomerId = null): LengthAwarePaginator
     {
-        // TODO: build query from filters with sane defaults and ACL scoping.
-        throw new \LogicException('Not implemented');
+        return $this->repository->paginateForCaller($filters, $perPage, $callerCustomerId);
     }
 
     public function findByUuid(string $uuid): ?Quotation
     {
-        // TODO: eager-load products + contact + statusLogs.
-        throw new \LogicException('Not implemented');
+        return $this->repository->findByUuidWithRelations($uuid);
     }
 
     /** @return Collection<int, Quotation> */
     public function findExpiring(int $withinDays = 7): Collection
     {
-        // TODO: status = published AND expires_at within window.
-        throw new \LogicException('Not implemented');
+        return $this->repository->expiringBefore(Carbon::now()->addDays($withinDays));
     }
 }
